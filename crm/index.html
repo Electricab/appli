@@ -142,6 +142,11 @@
     .tool:disabled { opacity: .35; }
     .save-state { position: absolute; right: 8px; top: 6px; font-size: 0.7rem; color: #94a3b8; pointer-events: none; }
     #page { position: relative; background: #fff; }
+    .note-bar { touch-action: pan-y; } /* pincer sur la barre ne zoome pas toute la page */
+    #note-zoom {
+      position: fixed; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); z-index: 5; font: inherit; font-size: 0.85rem; font-weight: 600;
+      color: #fff; background: rgba(27,31,36,.8); border: 0; border-radius: 18px; padding: 8px 14px;
+    }
     #ink { position: sticky; display: block; touch-action: none; width: 100%; }
     #note-tip { position: absolute; left: 0; right: 0; top: 24px; text-align: center; color: #94a3b8; font-size: 0.9rem; pointer-events: none; padding: 0 20px; }
 
@@ -400,6 +405,7 @@
       <canvas id="ink"></canvas>
       <div id="note-tip"></div>
       <span class="note-aff" id="note-aff"></span>
+      <button type="button" id="note-zoom" aria-label="Revenir à la taille normale" hidden></button>
       <span class="save-state" id="note-state"></span>
     </div>
   </section>
@@ -1215,7 +1221,7 @@
     const ctx = canvas.getContext('2d');
     const SIZES = [3, 5, 9];
     const note = {
-      meta: null, doc: null, k: 1, dpr: 1, viewH: 0, top: 0,
+      meta: null, doc: null, k: 1, dpr: 1, viewH: 0, top: 0, zoom: 1, panX: 0,
       tool: 'pen', color: load('crm-pen-color', '#1b1f24'), size: load('crm-pen-size', 1),
       finger: load('crm-finger-draws', false), undo: [], redo: [], isNew: false, dirty: false,
     };
@@ -1237,6 +1243,7 @@
       note.doc = Ink.decode(rec.body);
       note.doc.strokes.forEach(bbox);
       note.undo = []; note.redo = []; note.dirty = false;
+      note.zoom = 1; note.panX = 0;
       $('#note-date').value = meta.visit_date;
       $('#note-done').checked = !!meta.done;
       renderTypeSeg($('#note-type'), meta.visit_type);
@@ -1267,7 +1274,8 @@
     function layoutNote() {
       const bar = $('.note-bar').getBoundingClientRect().height;
       const cssW = pageEl.clientWidth;
-      note.k = cssW / Ink.W;
+      note.k = cssW / Ink.W * note.zoom;
+      clampPan();
       note.viewH = window.innerHeight - bar;
       note.dpr = Math.min(window.devicePixelRatio || 1, 3);
       canvas.style.top = `${bar}px`;
@@ -1276,22 +1284,54 @@
       canvas.height = Math.round(note.viewH * note.dpr);
       // La page fait au moins 1,5 écran et garde toujours de la place sous la dernière ligne écrite
       const used = usedBottom();
-      note.doc.h = Math.max(note.doc.h || 0, used + 900, (note.viewH / note.k) * 1.5);
+      note.doc.h = Math.max(note.doc.h || 0, used + 900, (note.viewH / (cssW / Ink.W)) * 1.5);
       pageEl.style.height = `${note.doc.h * note.k}px`;
       $('#note-tip').textContent = note.doc.strokes.length ? '' : note.finger
-        ? 'Écrivez au doigt. Deux doigts pour faire défiler.'
-        : 'Écrivez avec le stylet. Un doigt fait défiler la page.';
+        ? 'Écrivez au doigt. Deux doigts pour faire défiler ou zoomer.'
+        : 'Écrivez avec le stylet. Un doigt fait défiler la page, deux doigts zooment.';
+      renderZoom();
       redraw();
     }
 
     // Position de la page affichée dans le canvas (le canvas reste fixe, la page défile dessous)
     const pageOffset = () => canvas.getBoundingClientRect().top - pageEl.getBoundingClientRect().top;
 
+    // ---------- Zoom ----------
+    const ZOOM_MAX = 5;
+    const clampPan = () => { note.panX = Math.max(0, Math.min(note.panX, pageEl.clientWidth * (note.zoom - 1))); };
+    const pageTransform = () => ctx.setTransform(note.dpr, 0, 0, note.dpr, -note.panX * note.dpr, -note.top * note.dpr);
+    function renderZoom() {
+      $('#note-zoom').hidden = note.zoom === 1;
+      $('#note-zoom').textContent = `🔍 ${Math.round(note.zoom * 100)} % ✕`;
+    }
+
+    // Change l'échelle en gardant le point (px, py) de la page sous la position (cx, cy) de l'écran
+    function zoomTo(zoom, px, py, cx, cy) {
+      note.zoom = Math.max(1, Math.min(ZOOM_MAX, zoom));
+      note.k = pageEl.clientWidth / Ink.W * note.zoom;
+      pageEl.style.height = `${note.doc.h * note.k}px`;
+      const r = pageEl.getBoundingClientRect();
+      note.panX = px * note.k - (cx - r.left);
+      clampPan();
+      window.scrollBy(0, py * note.k - (cy - r.top));
+      renderZoom();
+      requestRedraw();
+    }
+    $('#note-zoom').addEventListener('click', () => {
+      const r = canvas.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      const [px, py] = toPage({ clientX: cx, clientY: cy });
+      zoomTo(1, px, py, cx, cy);
+    });
+
+    // Un seul dessin par image affichée, même si plusieurs gestes arrivent entre deux
+    let redrawFrame = 0;
+    const requestRedraw = () => { redrawFrame ||= requestAnimationFrame(() => { redrawFrame = 0; if (state.screen === 'note') redraw(); }); };
+
     function redraw() {
       if (!note.doc) return;
       note.top = pageOffset();
       const k = note.k, top = note.top / k, bottom = top + note.viewH / k;
-      ctx.setTransform(note.dpr, 0, 0, note.dpr, 0, -note.top * note.dpr);
+      pageTransform();
       const visible = {
         ...note.doc,
         strokes: note.doc.strokes.filter(s => s.y1 >= top && s.y0 <= bottom),
@@ -1331,6 +1371,14 @@
         ctx.beginPath(); ctx.arc((x0 + x1) / 2 * k, (y0 + y1) / 2 * k, 9, 0, Math.PI * 2); ctx.fill();
         ctx.fillStyle = '#fff'; ctx.font = '12px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
         ctx.fillText('✥', (x0 + x1) / 2 * k, (y0 + y1) / 2 * k + 1);
+        // photo seule : poignées aux quatre coins pour la redimensionner
+        const photo = onePhotoSelected();
+        if (photo) {
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = '#0f766e';
+          ctx.fillStyle = '#fff';
+          for (const c of photoCorners(photo)) { ctx.beginPath(); ctx.arc(c.x * k, c.y * k, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+        }
       }
       ctx.restore();
     }
@@ -1354,14 +1402,55 @@
       return [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
     };
 
+    const photoAt = (x, y) => note.doc.images.findLast(i => x >= i.x && x <= i.x + i.w && y >= i.y && y <= i.y + i.h);
+    const photoSelection = img => img ? { strokes: [], images: [img], box: selBox([], [img]) } : null;
+
+    // ---------- Redimensionner une photo par un coin ----------
+    // Le coin opposé reste en place et les proportions sont gardées
+    const PHOTO_MIN = 60, CORNER_GRAB = 28;
+    const onePhotoSelected = () => note.sel?.images?.length === 1 && !note.sel.strokes.length ? note.sel.images[0] : null;
+    const photoCorners = i => [[0, 0], [1, 0], [0, 1], [1, 1]].map(([cx, cy]) => ({ cx, cy, x: i.x + cx * i.w, y: i.y + cy * i.h }));
+
+    // Coin de la photo sélectionnée sous le point (x, y) ; sur une petite photo, le milieu reste libre pour la déplacer
+    function cornerAt(x, y) {
+      const img = onePhotoSelected();
+      if (!img) return null;
+      const dist = c => Math.hypot(c.x - x, c.y - y) * note.k;
+      const best = photoCorners(img).sort((a, b) => dist(a) - dist(b))[0];
+      const inside = x > img.x && x < img.x + img.w && y > img.y && y < img.y + img.h;
+      const reach = inside ? Math.min(CORNER_GRAB, Math.min(img.w, img.h) * note.k * 0.3) : CORNER_GRAB;
+      return dist(best) <= reach ? best : null;
+    }
+
+    function startResize(pointer, corner, x, y) {
+      const img = onePhotoSelected(), { w, h } = img;
+      const ax = img.x + (1 - corner.cx) * w, ay = img.y + (1 - corner.cy) * h; // coin opposé, fixe
+      const sx = corner.cx ? 1 : -1, sy = corner.cy ? 1 : -1;
+      // La photo reste dans la largeur de la page et sous le haut ; vers le bas, la page s'allonge
+      const room = Math.min(sx > 0 ? (Ink.W - ax) / w : ax / w, sy > 0 ? Infinity : ay / h);
+      selGesture = {
+        pointer, kind: 'resize', img, w, h, ax, ay, sx, sy, ox: corner.x - x, oy: corner.y - y,
+        before: { x: img.x, y: img.y, w, h }, min: Math.min(1, Math.max(PHOTO_MIN / w, PHOTO_MIN / h)), max: Math.max(1, room),
+      };
+    }
+
+    function resizeTo(x, y) {
+      const g = selGesture;
+      const dx = (x + g.ox - g.ax) * g.sx, dy = (y + g.oy - g.ay) * g.sy;
+      const scale = Math.max(g.min, Math.min(g.max, (dx * g.w + dy * g.h) / (g.w * g.w + g.h * g.h)));
+      const w = g.w * scale, h = g.h * scale;
+      Object.assign(g.img, { w, h, x: g.sx > 0 ? g.ax : g.ax - w, y: g.sy > 0 ? g.ay : g.ay - h });
+      note.sel.box = selBox([], [g.img]);
+      grow(g.img.y + h);
+    }
+
     // Un trait est sélectionné quand au moins la moitié de ses points est dans la zone
     function finishRegion() {
       let poly = selGesture.pts;
       // Simple appui sur une photo : elle est sélectionnée
       const xs = poly.filter((_, i) => i % 2 === 0), ys = poly.filter((_, i) => i % 2);
-      if (Math.max(...xs) - Math.min(...xs) < 12 && Math.max(...ys) - Math.min(...ys) < 12) {
-        const hit = note.doc.images.findLast(i => xs[0] >= i.x && xs[0] <= i.x + i.w && ys[0] >= i.y && ys[0] <= i.y + i.h);
-        note.sel = hit ? { strokes: [], images: [hit], box: selBox([], [hit]) } : null;
+      if (Math.max(...xs) - Math.min(...xs) < 12 / note.zoom && Math.max(...ys) - Math.min(...ys) < 12 / note.zoom) {
+        note.sel = photoSelection(photoAt(xs[0], ys[0]));
         return;
       }
       if (note.selMode === 'rect') {
@@ -1383,7 +1472,7 @@
       for (const s of strokes) {
         for (let i = 0; i < s.pts.length; i += 3) {
           s.pts[i] += dx; s.pts[i + 1] += dy;
-          if (round) { s.pts[i] = Math.round(s.pts[i]); s.pts[i + 1] = Math.round(s.pts[i + 1]); }
+          if (round) { s.pts[i] = Math.round(s.pts[i] * 10) / 10; s.pts[i + 1] = Math.round(s.pts[i + 1] * 10) / 10; }
         }
         bbox(s);
       }
@@ -1431,7 +1520,7 @@
       toast(note.selMode === 'rect' ? 'Sélection rectangle : entourez la zone, puis faites-la glisser (réappuyez pour le lasso)'
         : 'Sélection au lasso : entourez la zone, puis faites-la glisser (réappuyez pour le rectangle)');
     });
-    window.addEventListener('scroll', () => { if (state.screen === 'note') requestAnimationFrame(redraw); }, { passive: true });
+    window.addEventListener('scroll', () => { if (state.screen === 'note') requestRedraw(); }, { passive: true });
     window.addEventListener('resize', () => { if (state.screen === 'note') layoutNote(); });
 
     function grow(y) {
@@ -1468,7 +1557,7 @@
 
     function applyOp(op, reverse) {
       clearSelection();
-      if (op.type === 'crop') {
+      if (op.type === 'crop' || op.type === 'resize') {
         Object.assign(op.img, reverse ? op.before : op.after);
         changed(); redraw();
         return;
@@ -1492,11 +1581,37 @@
     // Saisie : stylet = écrire ; doigt = faire défiler (ou écrire si l'option est activée, deux doigts pour défiler)
     const touches = new Map();
     let current = null, erasing = null, penDown = false, fling = null;
+    let pinch = null; // deux doigts : { ids, d0, zoom0, px, py, zooming }
+
+    function startPinch() {
+      const ids = [...touches.keys()].slice(0, 2), [a, b] = ids.map(id => touches.get(id));
+      a.v = a.vx = b.v = b.vx = 0;
+      const [px, py] = toPage({ clientX: (a.x + b.x) / 2, clientY: (a.y + b.y) / 2 });
+      pinch = { ids, d0: Math.hypot(a.x - b.x, a.y - b.y), zoom0: note.zoom, px, py, zooming: false };
+    }
+
+    function movePinch() {
+      const [a, b] = pinch.ids.map(id => touches.get(id));
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      // Petit seuil : deux doigts qui font défiler ne changent pas la taille
+      if (!pinch.zooming && Math.abs(d - pinch.d0) > 14) { pinch.zooming = true; pinch.d0 = d; }
+      zoomTo(pinch.zooming ? pinch.zoom0 * d / Math.max(1, pinch.d0) : note.zoom, pinch.px, pinch.py, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    }
+
+    // Deuxième doigt posé : le geste commencé avec le premier s'arrête
+    function stopFingerGesture() {
+      if (current) { note.doc.strokes.pop(); current = null; }
+      if (erasing) endErase();
+      if (selGesture) { if (selGesture.kind === 'region') selGesture = null; else endSelGesture(); }
+      redraw();
+    }
 
     const toPage = e => {
       const r = pageEl.getBoundingClientRect();
-      return [(e.clientX - r.left) / note.k, (e.clientY - r.top) / note.k];
+      return [(e.clientX - r.left + note.panX) / note.k, (e.clientY - r.top) / note.k];
     };
+    // Page agrandie : points plus précis (au dixième), sinon l'écriture fine serait en escalier
+    const fine = v => note.zoom > 1 ? Math.round(v * 10) / 10 : Math.round(v);
     const pressure = e => e.pointerType === 'pen' && e.pressure > 0 ? Math.max(1, Math.min(9, Math.round(e.pressure * 9))) : 5;
     const drawsWith = e => e.pointerType === 'pen' || e.pointerType === 'mouse' || (e.pointerType === 'touch' && note.finger && touches.size <= 1);
 
@@ -1504,13 +1619,15 @@
       cancelAnimationFrame(fling);
       if (e.pointerType === 'touch') {
         if (penDown) return; // paume posée pendant l'écriture : ignorée
-        touches.set(e.pointerId, { y: e.clientY, t: e.timeStamp, v: 0 });
-        if (note.finger && touches.size === 2 && current) { // deuxième doigt : c'était un défilement
-          note.doc.strokes.pop(); current = null; redraw();
+        touches.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t: e.timeStamp, v: 0, vx: 0, tap: touches.size === 0 });
+        if (touches.size >= 2) {
+          for (const t of touches.values()) t.tap = false;
+          if (!pinch) { stopFingerGesture(); startPinch(); }
+          return;
         }
-      }
+      } else { if (current || erasing || selGesture) stopFingerGesture(); touches.clear(); pinch = null; } // le stylet écrit : la paume déjà posée ne fait plus rien bouger
       // Une zone sélectionnée (une photo par exemple) se déplace aussi au doigt
-      const dragsSel = e.pointerType === 'touch' && note.tool === 'select' && inSelection(...toPage(e));
+      const dragsSel = e.pointerType === 'touch' && note.tool === 'select' && (inSelection(...toPage(e)) || !!cornerAt(...toPage(e)));
       if (!drawsWith(e) && !dragsSel) return;
       try { canvas.setPointerCapture(e.pointerId); } catch { /* pointeur déjà relâché */ }
       if (e.pointerType === 'pen') penDown = true;
@@ -1518,7 +1635,9 @@
       $('#note-tip').textContent = '';
       if (note.tool === 'eraser') { erasing = { pointer: e.pointerId, removed: [] }; eraseAt(x, y); return; }
       if (note.tool === 'select') {
-        if (inSelection(x, y)) {
+        const corner = cornerAt(x, y);
+        if (corner) startResize(e.pointerId, corner, x, y);
+        else if (inSelection(x, y)) {
           selGesture = { pointer: e.pointerId, kind: 'move', x, y, dx: 0, dy: 0 };
         } else {
           note.sel = null;
@@ -1528,7 +1647,7 @@
         return;
       }
       const hl = note.tool === 'hl';
-      current = { pointer: e.pointerId, s: { c: hl ? '#facc15' : note.color, s: hl ? 22 : SIZES[note.size], a: hl ? 0.35 : 1, pts: [Math.round(x), Math.round(y), pressure(e)] } };
+      current = { pointer: e.pointerId, s: { c: hl ? '#facc15' : note.color, s: hl ? 22 : SIZES[note.size], a: hl ? 0.35 : 1, pts: [fine(x), fine(y), pressure(e)] } };
       note.doc.strokes.push(current.s);
       bbox(current.s);
       redraw();
@@ -1539,15 +1658,19 @@
         && !(selGesture?.pointer === e.pointerId)) {
         // Défilement manuel (le canvas bloque le défilement natif pour que le stylet écrive)
         const t = touches.get(e.pointerId);
-        const dy = e.clientY - t.y, dt = Math.max(1, e.timeStamp - t.t);
-        if (!note.finger || touches.size >= 2) window.scrollBy(0, -dy / (note.finger ? touches.size : 1));
-        t.v = 0.8 * (dy / dt) + 0.2 * t.v; t.y = e.clientY; t.t = e.timeStamp;
+        const dx = e.clientX - t.x, dy = e.clientY - t.y, dt = Math.max(1, e.timeStamp - t.t);
+        t.v = 0.8 * (dy / dt) + 0.2 * t.v; t.vx = 0.8 * (dx / dt) + 0.2 * t.vx;
+        t.x = e.clientX; t.y = e.clientY; t.t = e.timeStamp;
+        if (Math.hypot(t.x - t.x0, t.y - t.y0) > 8) t.tap = false;
+        if (pinch) { if (pinch.ids.includes(e.pointerId)) movePinch(); }
+        else if (!note.finger) panBy(dx, dy);
         return;
       }
       if (erasing?.pointer === e.pointerId) { const [x, y] = toPage(e); eraseAt(x, y); return; }
       if (selGesture?.pointer === e.pointerId) {
         const [x, y] = toPage(e);
-        if (selGesture.kind === 'region') {
+        if (selGesture.kind === 'resize') resizeTo(x, y);
+        else if (selGesture.kind === 'region') {
           const p = selGesture.pts;
           if (note.selMode === 'rect') p.splice(2, 2, Math.round(x), Math.round(y));
           else if (Math.hypot(x - p[p.length - 2], y - p[p.length - 1]) >= 4) p.push(Math.round(x), Math.round(y));
@@ -1567,44 +1690,78 @@
       const from = Math.max(0, s.pts.length / 3 - 2);
       for (const ev of events) {
         const [x, y] = toPage(ev), n = s.pts.length;
-        if (Math.hypot(x - s.pts[n - 3], y - s.pts[n - 2]) < 1.5) continue;
-        s.pts.push(Math.round(x), Math.round(y), pressure(ev));
+        if (Math.hypot(x - s.pts[n - 3], y - s.pts[n - 2]) < 1.5 / note.zoom) continue;
+        s.pts.push(fine(x), fine(y), pressure(ev));
         s.y0 = Math.min(s.y0, y - s.s * 2); s.y1 = Math.max(s.y1, y + s.s * 2);
         grow(y);
       }
       // Dessin immédiat de la fin du trait seulement (le surligneur est redessiné en entier)
       if (s.a < 1) redraw();
       else {
-        ctx.setTransform(note.dpr, 0, 0, note.dpr, 0, -note.top * note.dpr);
+        pageTransform();
         Ink.drawStroke(ctx, { ...s, pts: s.pts.slice(from * 3) }, note.k);
       }
     });
 
-    function endPointer(e) {
-      if (e.pointerType === 'pen') penDown = false;
-      const t = touches.get(e.pointerId);
-      touches.delete(e.pointerId);
-      if (t && !current && !erasing && (!note.finger || touches.size >= 1) && Math.abs(t.v) > 0.2) {
-        // Élan après un glissé du doigt
-        let v = t.v * 16;
-        const step = () => { window.scrollBy(0, -v); v *= 0.94; if (Math.abs(v) > 0.5) fling = requestAnimationFrame(step); };
-        fling = requestAnimationFrame(step);
-      }
-      if (selGesture?.pointer === e.pointerId) {
-        if (selGesture.kind === 'region') finishRegion();
-        else if (Math.abs(selGesture.dx) + Math.abs(selGesture.dy) > 0.5) {
-          moveStrokes(note.sel.strokes, 0, 0);
-          note.undo.push({ type: 'move', strokes: note.sel.strokes, images: note.sel.images, dx: selGesture.dx, dy: selGesture.dy });
+    // Déplace la vue : en hauteur la page défile, en largeur seulement si elle est agrandie
+    function panBy(dx, dy) {
+      window.scrollBy(0, -dy);
+      if (note.zoom > 1) { note.panX -= dx; clampPan(); requestRedraw(); }
+    }
+
+    function endSelGesture() {
+      const g = selGesture;
+      if (g.kind === 'region') finishRegion();
+      else if (g.kind === 'resize') {
+        const { x, y, w, h } = g.img, after = { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+        Object.assign(g.img, after);
+        note.sel.box = selBox([], [g.img]);
+        if (after.w !== Math.round(g.before.w) || after.h !== Math.round(g.before.h)) {
+          note.undo.push({ type: 'resize', img: g.img, before: g.before, after });
           note.redo = [];
           changed();
-        }
-        selGesture = null;
-        redraw(); renderTools();
+        } else Object.assign(g.img, g.before);
+      } else if (Math.abs(g.dx) + Math.abs(g.dy) > 0.5) {
+        moveStrokes(note.sel.strokes, 0, 0);
+        note.undo.push({ type: 'move', strokes: note.sel.strokes, images: note.sel.images, dx: g.dx, dy: g.dy });
+        note.redo = [];
+        changed();
       }
-      if (erasing?.pointer === e.pointerId) {
-        if (erasing.removed.length) { note.undo.push({ type: 'remove', strokes: erasing.removed }); note.redo = []; changed(); }
-        erasing = null; renderTools();
+      selGesture = null;
+      redraw(); renderTools();
+    }
+
+    function endErase() {
+      if (erasing.removed.length) { note.undo.push({ type: 'remove', strokes: erasing.removed }); note.redo = []; changed(); }
+      erasing = null; renderTools();
+    }
+
+    function endPointer(e) {
+      if (e.pointerType === 'pen') penDown = false;
+      const t = touches.get(e.pointerId), pinched = pinch?.ids.includes(e.pointerId) ? pinch : null;
+      touches.delete(e.pointerId);
+      if (pinched) {
+        pinch = null;
+        if (note.zoom < 1.06) zoomTo(1, pinched.px, pinched.py, t.x, t.y); // presque à la taille normale : on y revient
+        // Le doigt restant ne provoque ni saut ni élan
+        for (const o of touches.values()) { o.v = o.vx = 0; }
+        if (touches.size >= 2) startPinch();
       }
+      const flings = t && e.type === 'pointerup' && !current && !erasing && !selGesture && (pinched ? !pinched.zooming : !note.finger && !touches.size);
+      if (flings && Math.hypot(t.v, note.zoom > 1 ? t.vx : 0) > 0.2) {
+        // Élan après un glissé du doigt
+        let v = t.v * 16, vx = t.vx * 16;
+        const step = () => { panBy(vx, v); v *= 0.94; vx *= 0.94; if (Math.hypot(v, vx) > 0.5) fling = requestAnimationFrame(step); };
+        cancelAnimationFrame(fling);
+        fling = requestAnimationFrame(step);
+      }
+      // Outil de sélection : un appui du doigt sur une photo la sélectionne
+      if (t?.tap && e.type === 'pointerup' && note.tool === 'select' && !selGesture) {
+        const img = photoAt(...toPage(e));
+        if (img) { note.sel = photoSelection(img); redraw(); renderTools(); }
+      }
+      if (selGesture?.pointer === e.pointerId) endSelGesture();
+      if (erasing?.pointer === e.pointerId) endErase();
       if (current?.pointer === e.pointerId) {
         note.undo.push({ type: 'add', strokes: [{ s: current.s, i: note.doc.strokes.length - 1 }] });
         note.redo = [];
@@ -1616,7 +1773,7 @@
     canvas.addEventListener('pointercancel', endPointer);
 
     function eraseAt(x, y) {
-      const hit = note.doc.strokes.filter(s => Ink.hits(s, x, y, 12));
+      const hit = note.doc.strokes.filter(s => Ink.hits(s, x, y, 12 / note.zoom));
       if (!hit.length) return;
       for (const s of hit) {
         const i = note.doc.strokes.indexOf(s);
@@ -1674,10 +1831,10 @@
         await idb.putPhoto({ id, data: base64 });
         save(PHOTO_OUTBOX, [...load(PHOTO_OUTBOX, []), id]);
         // Sous ce qui est déjà écrit si c'est visible à l'écran, sinon en haut de l'écran
-        const scale = Math.min(800 / width, 800 / height, 1), w = width * scale, h = height * scale;
+        const viewW = Ink.W / note.zoom, scale = Math.min(0.8 * viewW / width, 0.8 * viewW / height, 1), w = width * scale, h = height * scale;
         const viewTop = pageOffset() / note.k, viewBottom = viewTop + note.viewH / note.k, bottom = usedBottom();
         const y = Math.round((bottom > viewTop && bottom < viewBottom - 100 ? bottom : viewTop) + 30);
-        const img = { id, x: Math.round((Ink.W - w) / 2), y, w: Math.round(w), h: Math.round(h) };
+        const img = { id, x: Math.round(note.panX / note.k + (viewW - w) / 2), y, w: Math.round(w), h: Math.round(h) };
         note.doc.images.push(img);
         while (note.doc.h - 500 < img.y + img.h) note.doc.h += 1000;
         pageEl.style.height = `${note.doc.h * note.k}px`;
@@ -1688,7 +1845,7 @@
         note.sel = { strokes: [], images: [img], box: selBox([], [img]) };
         $('#note-tip').textContent = '';
         changed(); redraw(); renderTools();
-        toast('Photo ajoutée : faites-la glisser pour la placer, ✂️ pour la rogner');
+        toast('Photo ajoutée : glissez-la pour la placer, tirez un coin pour la redimensionner');
       } catch (e) {
         toast(e.message);
       }
@@ -1808,6 +1965,7 @@
         syncSoon(500);
       }
       note.meta = null; note.isNew = false;
+      touches.clear(); pinch = null; cancelAnimationFrame(fling);
     }
 
     $('#tool-delete').addEventListener('click', async () => {
